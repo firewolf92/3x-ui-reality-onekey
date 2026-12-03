@@ -68,6 +68,80 @@ bash /root/onekey-install.sh --preflight
 
 预检通过**不等于**软件源、GitHub 下载、ACME 证书签发或后续 Reality 客户端连接一定成功；这些涉及外部网络和软件版本，仍需在安装后验收。
 
+## 稳定性增强：DNS / 内存 / 连接
+
+本次增强来自实际 VPS 的间歇性连接中断排查：默认 DNS 曾出现解析超时，切换经过测试的公共解析器后运行改善。DNS 及返回的目标地址均可能影响连接；不能保证所有断联都由 DNS 引起。
+
+### DNS 安装前检查和修复
+
+正式安装与只读 `--preflight` 都增加三轮系统 IPv4 解析检查（Reality 目标域名、api.github.com、raw.githubusercontent.com），每次查询最多 5 秒。若已有 dig、resolvectl 且能唯一识别默认 IPv4 网卡，也直接检查该网卡的普通 IPv4 DNS 服务器，减少本机缓存掩盖问题的风险。安装 dnsutils 后再复测。单次失败会停止后续安装，不能通过短期测试保证长期稳定。预检也验证目标站点 HTTPS/TLS 传输连通性（非 REALITY 认证）。HTTP 状态错误不作为 TLS 传输失败。
+
+正常安装时，若检测失败且处于交互式终端，脚本会询问是否尝试修复；无人值守和 `--preflight` 不会改 DNS。已经部署的 VPS 不要重跑完整安装；可以下载安装器并单独执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/firewolf92/3x-ui-reality-onekey/main/install.sh -o /root/onekey-install.sh
+bash -n /root/onekey-install.sh
+# 自定义目标域名时，请替换为实际目标
+REALITY_SNI=www.microsoft.com bash /root/onekey-install.sh --dns-repair
+```
+
+修复仅支持交互式 Ubuntu、单一 Netplan/networkd DHCPv4 网卡、systemd-resolved、无 IPv6 默认路由且没有已有静态 DNS 的受限环境。需预装 dig 与 Python YAML 模块（通常随 Ubuntu Netplan 已安装；缺失则停止，不能在 DNS 故障时假定 APT 可用）。Debian、静态网卡、NetworkManager、IPv6/复杂网络、已有手工 DNS 等配置保持原样，请根据实际网络管理方式处理。若初次下载本项目本身就因 DNS 失败，需先通过服务商控制台解决 DNS，脚本无法在下载前自修复。
+
+候选 DNS 按 8.8.8.8、9.9.9.9、1.1.1.1 的顺序实际测试，至少两个全部通过才允许继续；不是无条件使用固定公共 DNS，也不按毫秒数单独排序。请先确认公共 DNS 不会影响私有域名和服务商内部网络，且可以使用 VPS 控制台。输入 `DNS-REPAIR` 后才会修改：
+
+- 备份原 Netplan 和当前运行 DNS 至 root 私有目录 `/root/onekey-dns-backup.*`（脚本打印确切路径）。
+- 新建 `/etc/netplan/99-onekey-dns.yaml`，不覆盖现有文件；关闭 DHCP 下发 DNS，写入通过测试的两个候选。
+- 运行 `netplan generate`，校验合并后配置与原配置的差异仅为 DNS；用 resolvectl 切换当前解析器并复测。
+- 不执行 netplan apply/try、不重启网络、SSH 或 VPS；写入后失败时尝试撤销自己的文件并恢复原运行 DNS，若撤销失败请使用备份人工恢复。
+
+成功后需要在方便的时段进行一次可控重启，并确认 `resolvectl status`、目标域名解析、核心服务、客户端及面板。原来已手工配置正确 DNS 的 VPS 不必执行修复。卸载 OneKey 和恢复到另一台 VPS 时，**不会**自动撤销或复制本机网络级设置（DNS、Swap、fwupd）；这些与 VPS 环境绑定，须单独检查。
+
+### DNS 回滚（只针对本工具创建的覆盖文件）
+
+先确保服务商控制台可用、管理员同意恢复原 DNS。使用修复时打印的真实备份目录，不要套用示例目录。以下命令在 root Bash 中执行；如果配置已被其他程序修改，停止并人工核对，不覆盖其他网络配置。
+
+```bash
+B=/root/onekey-dns-backup.实际目录
+F=/etc/netplan/99-onekey-dns.yaml
+# 仅在备份、文件内容都匹配且确实要回滚时执行
+if test -f "$B/overlay.yaml" && test -f "$B/interface" &&
+   test -s "$B/original-dns" && cmp -s "$F" "$B/overlay.yaml"; then
+  iface=$(cat "$B/interface")
+  mapfile -t old_dns < "$B/original-dns"
+  rm -- "$F"
+  if netplan generate; then
+    resolvectl dns "$iface" "${old_dns[@]}"
+    resolvectl flush-caches
+    resolvectl status "$iface"
+  else
+    install -m 600 "$B/overlay.yaml" "$F"
+    netplan generate
+    echo "回滚配置生成失败，已尝试恢复覆盖文件；请人工核查" >&2
+  fi
+else
+  echo "文件与备份不符，停止" >&2
+fi
+```
+
+### 低内存和 HAProxy
+
+安装时检测小于 768 MiB 且无 Swap 的 VPS，以及 KVM 下运行的 fwupd-refresh.timer，给出提示，不自动改分区、挂载或关闭系统服务。建议先确认磁盘、文件系统、现有 Swap 和内存压力；确实需要时按发行版说明配置 1 GiB Swap（保留已有 Swap、备份 fstab），并仅在确认是无物理固件更新需求的虚拟机且 fwupd 确实造成内存压力时考虑禁用。不要关闭正常安全更新。
+
+新安装的 HAProxy 仅在 xray_reality 后端设置 `timeout tunnel 30m`，保留 connect 5s、client/server 1m 和 Caddy 后端策略。启动期间 Xray 可能比 HAProxy 晚就绪数秒，后端自动恢复为 UP 后再验证客户端；启动 DOWN 日志本身不代表持续故障。现有 VPS 不会被重新安装或强制改动。
+
+`onekey-status --health` 输出不含客户端链接和面板秘密路径的诊断报告：DNS 多轮解析、目标 HTTPS、端口、内存/Swap、Xray 版本、24 小时 OOM 匹配日志行数、1 小时 REALITY 连接结束记录及 SD/CD/cD/sD 数量。原默认状态输出仍保留客户端链接，不能公开分享。日志数包含公网其他连接，不等于网页访问失败率；DNS 缓存可能影响短期检测。
+
+已安装的 VPS 可以仅刷新状态工具，不重装或重启服务（root）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/firewolf92/3x-ui-reality-onekey/main/status.sh -o /root/onekey-status.new
+bash -n /root/onekey-status.new &&
+  install -m 0755 /root/onekey-status.new /usr/local/sbin/onekey-status
+onekey-status --health
+```
+
+本次不自动升级或锁定新 Xray 内核；仍保留原有固定版 3x-ui 镜像、更新前完整备份及回滚工具。内核升级应单独验证，不与 DNS 修复同时进行。GitHub Actions 的模拟测试不能代替真实 VPS 重启、证书签发及端到端连接验收。
+
 ## 上游 3x-ui 删除后也能从自有镜像安装
 
 自有镜像计划固定官方 `v3.11.0`，保存该版本的 **amd64/arm64 程序包、官方 SHA256、安装器、CLI/systemd 辅助文件、GPL-3.0 许可证与完整源码归档**，发布到本仓库 Release `mirror-3xui-v3.11.0`。

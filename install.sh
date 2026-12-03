@@ -160,13 +160,222 @@ get_public_ipv4() {
   [[ "$PUBLIC_IPV4" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "无法获取 VPS 公网 IPv4。"
 }
 
+# Short bounded resolver checks. NSS may return cached answers; direct
+# upstream tests (when dig is installed) complement, not replace, NSS.
+dns_system_probe() {
+  local host round result failed=0
+  for round in 1 2 3; do
+    for host in "$REALITY_SNI" api.github.com raw.githubusercontent.com; do
+      if ! result=$(timeout 5 getent ahostsv4 "$host" 2>/dev/null) || [[ -z "$result" ]]; then
+        printf '[!] DNS round %s: %s failed or timed out\n' "$round" "$host" >&2
+        failed=1
+      fi
+    done
+    [[ "$round" == 3 ]] || sleep 1
+  done
+  return "$failed"
+}
+
+dns_default_iface() {
+  local routes
+  routes=$(ip -4 route show default | awk '{for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}' | sort -u)
+  [[ "$routes" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
+  printf '%s\n' "$routes"
+}
+
+dns_direct_probe() {
+  local server="$1" round host result
+  for round in 1 2 3; do
+    for host in "$REALITY_SNI" api.github.com raw.githubusercontent.com; do
+      result=$(dig @"$server" "$host" A +short +time=2 +tries=1 2>/dev/null) || return 1
+      grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' <<< "$result" || return 1
+    done
+  done
+}
+
+dns_stability_probe() {
+  local iface line server failed=0
+  local -a servers=()
+  dns_system_probe || failed=1
+  if command -v dig >/dev/null && command -v resolvectl >/dev/null &&
+     iface=$(dns_default_iface) && line=$(resolvectl dns "$iface" 2>/dev/null); then
+    IFS=' ' read -r -a servers <<< "${line#*: }"
+    for server in "${servers[@]}"; do
+      [[ "$server" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || continue
+      if ! dns_direct_probe "$server"; then
+        printf '[!] Configured DNS %s failed direct tests\n' "$server" >&2
+        failed=1
+      fi
+    done
+  else
+    printf '[!] Direct upstream DNS test unavailable; NSS results only.\n' >&2
+  fi
+  return "$failed"
+}
+
+# Only the tested single-interface Ubuntu DHCPv4/networkd layout is
+# eligible for persistent repair. Refuse static or complex configurations.
+dns_netplan_id() {
+  python3 -c '
+import sys,yaml,re
+n=yaml.safe_load(sys.stdin)["network"]
+e=n.get("ethernets",{})
+if len(e)!=1 or any(n.get(k) for k in ("bridges","bonds","vlans","tunnels","wifis","vrfs","dummy-devices","modems")):
+    sys.exit("Unsupported network layout")
+k,v=next(iter(e.items()))
+if not re.fullmatch(r"[A-Za-z0-9_.-]+",k) or (k!=sys.argv[1] and v.get("set-name")!=sys.argv[1]):
+    sys.exit("Interface mismatch")
+if v.get("renderer",n.get("renderer","networkd"))!="networkd" or v.get("dhcp4") is not True or v.get("dhcp6"):
+    sys.exit("Unsupported renderer/DHCP configuration")
+if v.get("nameservers",{}).get("addresses") or v.get("dhcp4-overrides",{}).get("use-dns") is False:
+    sys.exit("Existing manual DNS: refuse overwrite")
+print(k)
+' "$1"
+}
+
+dns_repair() (
+  require_root
+  load_os
+  [[ "$REALITY_SNI" =~ ^([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$ ]] || die "目标域名格式错误。"
+  [[ "$OS_ID" == ubuntu && -t 0 ]] || die "持久 DNS 修复仅支持交互式 Ubuntu Netplan；其他环境请人工修复。"
+  for cmd in dig netplan resolvectl python3 ip; do
+    command -v "$cmd" >/dev/null || die "缺少 $cmd；未修改 DNS。"
+  done
+  if ! systemctl is-active --quiet systemd-networkd || ! systemctl is-active --quiet systemd-resolved; then
+    die "不支持的网络管理方式；未修改 DNS。"
+  fi
+  iface=$(dns_default_iface) || die "无法唯一识别默认网卡。"
+  [[ -z "$(ip -6 route show default)" ]] || die "存在 IPv6 默认路由，需要人工核对 DNS。"
+  id=$(netplan get | dns_netplan_id "$iface") || die "Netplan 配置不符合安全修复条件。"
+  cfg=/etc/netplan/99-onekey-dns.yaml
+  for path in "$cfg" /run/netplan/99-onekey-dns.yaml /lib/netplan/99-onekey-dns.yaml; do
+    [[ ! -e "$path" && ! -L "$path" ]] || die "已有 DNS 覆盖文件；拒绝覆盖。"
+  done
+  old_line=$(resolvectl dns "$iface")
+  IFS=' ' read -r -a old_dns <<< "${old_line#*: }"
+  [[ "${#old_dns[@]}" -gt 0 ]] || die "无法保存当前 DNS。"
+  for server in "${old_dns[@]}"; do
+    [[ "$server" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "原 DNS 不是普通 IPv4；拒绝修改。"
+  done
+  chosen=()
+  for server in 8.8.8.8 9.9.9.9 1.1.1.1; do
+    if dns_direct_probe "$server"; then
+      log "DNS $server 通过候选测试"
+      chosen+=("$server")
+    else
+      printf '[!] DNS %s 未通过候选测试\n' "$server" >&2
+    fi
+    [[ "${#chosen[@]}" -lt 2 ]] || break
+  done
+  [[ "${#chosen[@]}" -eq 2 ]] || die "不足两个通过测试的公共 DNS；未修改系统。"
+  printf '网卡 %s DNS 将从 %s 切换为 %s；保留 IP、网关和路由。\n' "$iface" "${old_dns[*]}" "${chosen[*]}"
+  printf '公共 DNS 可能影响私有域名。仅在专用 VPS 上确认，并确保服务商控制台可用。\n'
+  read -r -p '确认请输入 DNS-REPAIR：' answer
+  [[ "$answer" == DNS-REPAIR ]] || die "已取消 DNS 修复。"
+  backup=$(mktemp -d /root/onekey-dns-backup.XXXXXXXX)
+  cp -a /etc/netplan "$backup/"
+  netplan get > "$backup/merged-before.yaml"
+  printf '%s\n' "$iface" > "$backup/interface"
+  printf '%s\n' "${old_dns[@]}" > "$backup/original-dns"
+  printf 'network:\n  version: 2\n  ethernets:\n    "%s":\n      dhcp4-overrides:\n        use-dns: false\n      nameservers:\n        addresses:\n          - %s\n          - %s\n' \
+    "$id" "${chosen[0]}" "${chosen[1]}" > "$backup/overlay.yaml"
+  dns_apply_overlay "$backup" "$cfg" "$iface" "$id" "${chosen[@]}"
+)
+
+# The write/verify transaction accepts explicit paths for isolated fixture tests.
+# Only dns_repair calls it on a real host after the eligibility and consent checks.
+dns_apply_overlay() (
+  local backup="$1" cfg="$2" iface="$3" id="$4"
+  shift 4
+  local -a chosen=("$@") old_dns=()
+  local created done_repair rc tmp_overlay
+  mapfile -t old_dns < "$backup/original-dns"
+  created=0
+  done_repair=0
+  rc=0
+  trap 'rc=$?; if [[ "$done_repair" == 0 && "$created" == 1 ]]; then
+      if cmp -s "$cfg" "$backup/overlay.yaml"; then
+        rm -f -- "$cfg" || printf "[!] 无法撤销 DNS 文件\n" >&2
+        netplan generate || printf "[!] 请从备份人工恢复 Netplan\n" >&2
+      else
+        printf "[!] DNS 文件已变化，请人工核对\n" >&2
+      fi
+      resolvectl dns "$iface" "${old_dns[@]}" || printf "[!] 请人工恢复运行 DNS\n" >&2
+      resolvectl flush-caches || true
+    fi
+    printf "DNS 备份目录: %s\n" "$backup"
+    exit "$rc"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  tmp_overlay=$(mktemp "$(dirname -- "$cfg")/.onekey-dns.XXXXXXXX") || die "无法创建临时文件。"
+  if ! cp "$backup/overlay.yaml" "$tmp_overlay" || ! chmod 600 "$tmp_overlay" || ! ln -T -- "$tmp_overlay" "$cfg"; then
+    rm -f -- "$tmp_overlay"
+    die "无法创建 DNS 文件。"
+  fi
+  created=1
+  rm -f -- "$tmp_overlay"
+  netplan generate || die "Netplan 生成失败，撤销本次修改。"
+  netplan get > "$backup/merged-after.yaml" || die "无法读取合并后的 Netplan。"
+  if ! python3 - "$backup" "$id" "${chosen[@]}" <<'PY_VERIFY_DNS'
+import sys,yaml,pathlib
+p=pathlib.Path(sys.argv[1])
+before=yaml.safe_load((p/"merged-before.yaml").read_text())
+after=yaml.safe_load((p/"merged-after.yaml").read_text())
+v=before["network"]["ethernets"][sys.argv[2]]
+v.setdefault("dhcp4-overrides",{})["use-dns"]=False
+v.setdefault("nameservers",{})["addresses"]=sys.argv[3:]
+if before!=after:
+    sys.exit("Unexpected effective Netplan changes")
+PY_VERIFY_DNS
+  then die "Netplan 合并结果不符合预期，撤销本次修改。"; fi
+  resolvectl dns "$iface" "${chosen[@]}" || die "运行 DNS 切换失败。"
+  resolvectl flush-caches || die "DNS 缓存清理失败。"
+  [[ "$(resolvectl dns "$iface")" == *": ${chosen[0]} ${chosen[1]}" ]] || die "运行 DNS 未按预期生效。"
+  dns_stability_probe || die "新 DNS 复测失败，撤销本次修改。"
+  done_repair=1
+  log "DNS 已持久化并通过复测；尚未重启验证。回滚见 README。"
+)
+
+dns_stability_gate() {
+  local read_only="$1"
+  if dns_stability_probe; then return 0; fi
+  if [[ "$read_only" == 0 && -t 0 ]]; then
+    local choice
+    read -r -p 'DNS 检测失败。尝试受保护的 DNS 修复？[y/N] ' choice
+    if [[ "$choice" == y || "$choice" == Y ]]; then
+      dns_repair
+      dns_stability_probe || die "DNS 仍未通过预检。"
+      return 0
+    fi
+  fi
+  die "DNS 稳定性预检失败；停止后续安装。请修复解析再运行安装。可在支持的 Ubuntu 上使用 --dns-repair。"
+}
+
+# Transport/HTTPS only; not a REALITY authentication test.
+target_tls_check() {
+  curl --noproxy '*' -4 -sS --connect-timeout 5 --max-time 12 \
+    -o /dev/null "https://${REALITY_SNI}/"
+}
+
+resource_advice() {
+  local mem swap
+  IFS=' ' read -r mem swap < <(awk '/^MemTotal:/{m=$2}/^SwapTotal:/{s=$2}END{print m,s}' /proc/meminfo)
+  if (( mem < 786432 && swap == 0 )); then
+    printf '[!] 低内存 VPS 且无 Swap；建议按 README 创建 1 GiB Swap（不自动写入磁盘）。\n' >&2
+  fi
+  if [[ "$(systemd-detect-virt 2>/dev/null || true)" == kvm ]] &&
+     systemctl is-active --quiet fwupd-refresh.timer; then
+    printf '[!] KVM 的 fwupd 定时任务已启用；仅在确有内存压力时按 README 评估关闭。\n' >&2
+  fi
+}
+
 # Read-only DNS validation before APT. getent is on stock Debian/Ubuntu.
 preflight_dns() {
   local domain="$1" ips
   if command -v getent >/dev/null 2>&1; then
-    ips=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u || true)
+    ips=$(timeout 5 getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u || true)
   elif command -v dig >/dev/null 2>&1; then
-    ips=$(dig +short A "$domain" | tr -d '\r' | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || true)
+    ips=$(dig +time=2 +tries=1 +short A "$domain" | tr -d '\r' | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || true)
   else
     die "缺少 getent/dig，无法进行无修改的 DNS 预检。"
   fi
@@ -175,7 +384,7 @@ preflight_dns() {
 }
 verify_dns() {
   local domain="$1" ips
-  ips=$(dig +short A "$domain" | tr -d '\r' | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || true)
+  ips=$(dig +time=2 +tries=1 +short A "$domain" | tr -d '\r' | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || true)
   grep -Fxq "$PUBLIC_IPV4" <<<"$ips" || die "$domain 当前没有直接解析到 $PUBLIC_IPV4。请检查 A 记录；Cloudflare 首次部署请使用 DNS only（灰云）。"
 }
 
@@ -459,6 +668,7 @@ backend caddy_tls
     server caddy 127.0.0.1:${CADDY_TLS_PORT} check
 backend xray_reality
     mode tcp
+    timeout tunnel 30m
     server xray 127.0.0.1:${XRAY_INTERNAL_PORT} check
 EOF_HAPROXY
   haproxy -c -f /etc/haproxy/haproxy.cfg
@@ -690,6 +900,11 @@ main() {
     resume_failed_install
     return
   fi
+  if [[ "${1:-}" == "--dns-repair" && $# -eq 1 ]]; then
+    REALITY_SNI="${REALITY_SNI:-$REALITY_SNI_DEFAULT}"
+    dns_repair
+    return
+  fi
   local preflight_only=0
   if [[ "${1:-}" == "--preflight" && $# -eq 1 ]]; then
     preflight_only=1
@@ -700,6 +915,11 @@ main() {
   prompt_values
   resolve_ssh_port
   preflight_clean_host
+  dns_stability_gate "$preflight_only"
+  if ! target_tls_check; then
+    die "目标站点 HTTPS 连接检查失败；请检查 DNS、TCP/TLS 及目标站点。尚未安装软件。"
+  fi
+  resource_advice
   get_public_ipv4
   log "检测到 VPS IPv4: $PUBLIC_IPV4"
   preflight_dns "$SITE_DOMAIN"
@@ -711,6 +931,8 @@ main() {
   mark_install_incomplete
   log "安装基础依赖..."
   install_base_packages
+  # dnsutils is now available; repeat the direct DNS tests before upstream install.
+  dns_stability_gate 0
   install_caddy
   # Reconfirm public DNS A records with dig once dnsutils is installed.
   verify_dns "$SITE_DOMAIN"
