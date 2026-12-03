@@ -281,7 +281,6 @@ dns_repair() (
     "$id" "${chosen[0]}" "${chosen[1]}" > "$backup/overlay.yaml"
   created=0
   done_repair=0
-  # shellcheck disable=SC2064
   trap 'rc=$?; if [[ "$done_repair" == 0 && "$created" == 1 ]]; then
       if cmp -s "$cfg" "$backup/overlay.yaml"; then
         rm -f -- "$cfg"
@@ -296,9 +295,15 @@ dns_repair() (
     exit "$rc"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  (set -o noclobber; cat "$backup/overlay.yaml" > "$cfg") || die "无法创建 DNS 文件。"
+  tmp_overlay=$(mktemp /etc/netplan/.onekey-dns.XXXXXXXX)
+  cp "$backup/overlay.yaml" "$tmp_overlay"
+  chmod 600 "$tmp_overlay"
+  if ! ln "$tmp_overlay" "$cfg"; then
+    rm -f -- "$tmp_overlay"
+    die "无法创建 DNS 文件。"
+  fi
   created=1
-  chmod 600 "$cfg"
+  rm -f -- "$tmp_overlay"
   netplan generate
   netplan get > "$backup/merged-after.yaml"
   python3 - "$backup" "$id" "${chosen[@]}" <<'PY_VERIFY_DNS'
@@ -314,6 +319,7 @@ if before!=after:
 PY_VERIFY_DNS
   resolvectl dns "$iface" "${chosen[@]}"
   resolvectl flush-caches
+  [[ "$(resolvectl dns "$iface")" == *": ${chosen[0]} ${chosen[1]}" ]] || die "运行 DNS 未按预期生效。"
   dns_stability_probe || die "新 DNS 复测失败，撤销本次修改。"
   done_repair=1
   log "DNS 已持久化并通过复测；尚未重启验证。回滚见 README。"
@@ -331,7 +337,7 @@ dns_stability_gate() {
       return 0
     fi
   fi
-  die "DNS 稳定性预检失败；未安装软件。请修复解析再运行安装。可在支持的 Ubuntu 上使用 --dns-repair。"
+  die "DNS 稳定性预检失败；停止后续安装。请修复解析再运行安装。可在支持的 Ubuntu 上使用 --dns-repair。"
 }
 
 # Transport/HTTPS only; not a REALITY authentication test.
