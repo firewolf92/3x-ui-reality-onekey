@@ -60,6 +60,90 @@ if dns_netplan_id ens3 < "$tmp/manual.yaml"; then echo 'FAIL: manual DNS accepte
 sed 's/dhcp4: true/dhcp4: true\n      renderer: NetworkManager/' "$tmp/netplan.yaml" > "$tmp/nm.yaml"
 if dns_netplan_id ens3 < "$tmp/nm.yaml"; then echo 'FAIL: NetworkManager accepted'; exit 1; fi
 
+# Exercise the real overlay transaction against temporary files and mocked
+# network commands. No live resolver or real /etc/netplan is touched.
+fixture="$tmp/transaction"
+mkdir -p "$fixture"
+overlay="$fixture/99-onekey-dns.yaml"
+cp "$tmp/netplan.yaml" "$fixture/merged-before.yaml"
+printf '%s\n' 192.0.2.53 192.0.2.54 > "$fixture/original-dns"
+cat > "$fixture/overlay.yaml" <<'YAML'
+network:
+  version: 2
+  ethernets:
+    ens3:
+      dhcp4-overrides:
+        use-dns: false
+      nameservers:
+        addresses:
+          - 8.8.8.8
+          - 9.9.9.9
+YAML
+cat > "$fixture/expected.yaml" <<'YAML'
+network:
+  version: 2
+  ethernets:
+    ens3:
+      match:
+        macaddress: "02:00:00:00:00:01"
+      set-name: ens3
+      dhcp4: true
+      mtu: 1500
+      dhcp4-overrides:
+        use-dns: false
+      nameservers:
+        addresses:
+          - 8.8.8.8
+          - 9.9.9.9
+YAML
+netplan() {
+  case "$1" in
+    generate)
+      if [[ -f "$fixture/generate-fails" && -f "$overlay" ]]; then return 1; fi
+      ;;
+    get)
+      if [[ -f "$fixture/bad-merge" ]]; then
+        sed 's/mtu: 1500/mtu: 1400/' "$fixture/expected.yaml"
+      else
+        cat "$fixture/expected.yaml"
+      fi
+      ;;
+    *) return 2 ;;
+  esac
+}
+resolvectl() {
+  if [[ "$1" == dns && $# -gt 2 ]]; then
+    shift 2
+    printf '%s\n' "$@" > "$fixture/runtime"
+  elif [[ "$1" == dns ]]; then
+    printf 'Link 2 (ens3): '
+    paste -sd ' ' "$fixture/runtime"
+  elif [[ "$1" != flush-caches ]]; then return 2; fi
+}
+dns_stability_probe() { [[ ! -f "$fixture/probe-fails" ]]; }
+cp "$fixture/original-dns" "$fixture/runtime"
+for failure in generate-fails bad-merge probe-fails; do
+  touch "$fixture/$failure"
+  if (dns_apply_overlay "$fixture" "$overlay" ens3 ens3 8.8.8.8 9.9.9.9); then
+    echo "FAIL: transaction accepted $failure"; exit 1
+  fi
+  [[ ! -e "$overlay" ]] || { echo 'FAIL: overlay not rolled back'; exit 1; }
+  cmp "$fixture/runtime" "$fixture/original-dns"
+  cmp "$fixture/merged-before.yaml" "$tmp/netplan.yaml"
+  rm "$fixture/$failure"
+done
+printf 'existing config\n' > "$overlay"
+if (dns_apply_overlay "$fixture" "$overlay" ens3 ens3 8.8.8.8 9.9.9.9); then
+  echo 'FAIL: existing overlay was overwritten'; exit 1
+fi
+grep -Fxq 'existing config' "$overlay"
+rm "$overlay"
+dns_apply_overlay "$fixture" "$overlay" ens3 ens3 8.8.8.8 9.9.9.9
+cmp "$overlay" "$fixture/overlay.yaml"
+[[ "$(stat -c %a "$overlay")" == 600 ]]
+[[ "$(paste -sd ' ' "$fixture/runtime")" == "8.8.8.8 9.9.9.9" ]]
+echo 'DNS write, merged-config verification, failure rollback and no-overwrite fixtures passed'
+
 # Timeout must be isolated to the intended backend, never global.
 awk '
 /^backend / {backend=$2}
