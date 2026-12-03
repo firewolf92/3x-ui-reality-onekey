@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install ShellCheck
-        run: sudo apt-get update && sudo apt-get install -y shellcheck jq caddy
+        run: sudo apt-get update && sudo apt-get install -y shellcheck jq caddy python3-yaml
       - name: Bash syntax
         run: |
           bash -n install.sh
@@ -28,10 +28,11 @@ jobs:
           bash -n tests/site-permissions-test.sh
           bash -n tests/fresh-preflight-test.sh
           bash -n tests/vendor-mirror-test.sh
+          bash -n tests/stability-test.sh
           bash -n scripts/build-3xui-mirror.sh
           python3 -m py_compile scripts/patch-3xui-installer.py
       - name: ShellCheck
-        run: shellcheck install.sh status.sh update.sh uninstall.sh recovery.sh resume-caddy.sh tests/recovery-test.sh tests/panel-auth-test.sh tests/caddy-resume-test.sh tests/site-permissions-test.sh tests/fresh-preflight-test.sh tests/vendor-mirror-test.sh scripts/build-3xui-mirror.sh
+        run: shellcheck install.sh status.sh update.sh uninstall.sh recovery.sh resume-caddy.sh tests/recovery-test.sh tests/panel-auth-test.sh tests/caddy-resume-test.sh tests/site-permissions-test.sh tests/fresh-preflight-test.sh tests/vendor-mirror-test.sh tests/stability-test.sh scripts/build-3xui-mirror.sh
       - name: Recovery safety tests
         run: bash tests/recovery-test.sh
       - name: 3x-ui CSRF login and inbound integration
@@ -42,6 +43,8 @@ jobs:
         run: bash tests/site-permissions-test.sh
       - name: Clean-VPS DNS preflight and install ordering
         run: bash tests/fresh-preflight-test.sh
+      - name: DNS stability and network repair guards
+        run: bash tests/stability-test.sh
       - name: Pinned 3x-ui fallback and checksums
         run: bash tests/vendor-mirror-test.sh
       - name: Patch exact upstream v3.11.0 installer in CI
