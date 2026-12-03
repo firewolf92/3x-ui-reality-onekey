@@ -236,14 +236,14 @@ print(k)
 dns_repair() (
   require_root
   load_os
-  REALITY_SNI="${REALITY_SNI:-$REALITY_SNI_DEFAULT}"
   [[ "$REALITY_SNI" =~ ^([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$ ]] || die "目标域名格式错误。"
   [[ "$OS_ID" == ubuntu && -t 0 ]] || die "持久 DNS 修复仅支持交互式 Ubuntu Netplan；其他环境请人工修复。"
   for cmd in dig netplan resolvectl python3 ip; do
     command -v "$cmd" >/dev/null || die "缺少 $cmd；未修改 DNS。"
   done
-  systemctl is-active --quiet systemd-networkd && systemctl is-active --quiet systemd-resolved ||
+  if ! systemctl is-active --quiet systemd-networkd || ! systemctl is-active --quiet systemd-resolved; then
     die "不支持的网络管理方式；未修改 DNS。"
+  fi
   iface=$(dns_default_iface) || die "无法唯一识别默认网卡。"
   [[ -z "$(ip -6 route show default)" ]] || die "存在 IPv6 默认路由，需要人工核对 DNS。"
   id=$(netplan get | dns_netplan_id "$iface") || die "Netplan 配置不符合安全修复条件。"
@@ -281,6 +281,7 @@ dns_repair() (
     "$id" "${chosen[0]}" "${chosen[1]}" > "$backup/overlay.yaml"
   created=0
   done_repair=0
+  rc=0
   trap 'rc=$?; if [[ "$done_repair" == 0 && "$created" == 1 ]]; then
       if cmp -s "$cfg" "$backup/overlay.yaml"; then
         rm -f -- "$cfg"
@@ -890,6 +891,7 @@ main() {
     return
   fi
   if [[ "${1:-}" == "--dns-repair" && $# -eq 1 ]]; then
+    REALITY_SNI="${REALITY_SNI:-$REALITY_SNI_DEFAULT}"
     dns_repair
     return
   fi
