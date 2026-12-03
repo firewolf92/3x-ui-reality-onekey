@@ -279,12 +279,23 @@ dns_repair() (
   printf '%s\n' "${old_dns[@]}" > "$backup/original-dns"
   printf 'network:\n  version: 2\n  ethernets:\n    "%s":\n      dhcp4-overrides:\n        use-dns: false\n      nameservers:\n        addresses:\n          - %s\n          - %s\n' \
     "$id" "${chosen[0]}" "${chosen[1]}" > "$backup/overlay.yaml"
+  dns_apply_overlay "$backup" "$cfg" "$iface" "$id" "${chosen[@]}"
+)
+
+# The write/verify transaction accepts explicit paths for isolated fixture tests.
+# Only dns_repair calls it on a real host after the eligibility and consent checks.
+dns_apply_overlay() (
+  local backup="$1" cfg="$2" iface="$3" id="$4"
+  shift 4
+  local -a chosen=("$@") old_dns=()
+  local created done_repair rc tmp_overlay
+  mapfile -t old_dns < "$backup/original-dns"
   created=0
   done_repair=0
   rc=0
   trap 'rc=$?; if [[ "$done_repair" == 0 && "$created" == 1 ]]; then
       if cmp -s "$cfg" "$backup/overlay.yaml"; then
-        rm -f -- "$cfg"
+        rm -f -- "$cfg" || printf "[!] 无法撤销 DNS 文件\n" >&2
         netplan generate || printf "[!] 请从备份人工恢复 Netplan\n" >&2
       else
         printf "[!] DNS 文件已变化，请人工核对\n" >&2
@@ -296,18 +307,16 @@ dns_repair() (
     exit "$rc"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  tmp_overlay=$(mktemp /etc/netplan/.onekey-dns.XXXXXXXX)
-  cp "$backup/overlay.yaml" "$tmp_overlay"
-  chmod 600 "$tmp_overlay"
-  if ! ln "$tmp_overlay" "$cfg"; then
+  tmp_overlay=$(mktemp "$(dirname -- "$cfg")/.onekey-dns.XXXXXXXX") || die "无法创建临时文件。"
+  if ! cp "$backup/overlay.yaml" "$tmp_overlay" || ! chmod 600 "$tmp_overlay" || ! ln -T -- "$tmp_overlay" "$cfg"; then
     rm -f -- "$tmp_overlay"
     die "无法创建 DNS 文件。"
   fi
   created=1
   rm -f -- "$tmp_overlay"
-  netplan generate
-  netplan get > "$backup/merged-after.yaml"
-  python3 - "$backup" "$id" "${chosen[@]}" <<'PY_VERIFY_DNS'
+  netplan generate || die "Netplan 生成失败，撤销本次修改。"
+  netplan get > "$backup/merged-after.yaml" || die "无法读取合并后的 Netplan。"
+  if ! python3 - "$backup" "$id" "${chosen[@]}" <<'PY_VERIFY_DNS'
 import sys,yaml,pathlib
 p=pathlib.Path(sys.argv[1])
 before=yaml.safe_load((p/"merged-before.yaml").read_text())
@@ -318,8 +327,9 @@ v.setdefault("nameservers",{})["addresses"]=sys.argv[3:]
 if before!=after:
     sys.exit("Unexpected effective Netplan changes")
 PY_VERIFY_DNS
-  resolvectl dns "$iface" "${chosen[@]}"
-  resolvectl flush-caches
+  then die "Netplan 合并结果不符合预期，撤销本次修改。"; fi
+  resolvectl dns "$iface" "${chosen[@]}" || die "运行 DNS 切换失败。"
+  resolvectl flush-caches || die "DNS 缓存清理失败。"
   [[ "$(resolvectl dns "$iface")" == *": ${chosen[0]} ${chosen[1]}" ]] || die "运行 DNS 未按预期生效。"
   dns_stability_probe || die "新 DNS 复测失败，撤销本次修改。"
   done_repair=1
